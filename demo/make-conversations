@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Writes made-up conversations to HOME/.claude, for the recording: make-conversations HOME"""
+import json, os, pathlib, sys, time
+
+home = pathlib.Path(sys.argv[1])
+MIN, HOUR, DAY = 60, 3600, 86400
+projects = {
+    "shop-api": [("Rate limit the login route", 4 * MIN), ("Migrate orders to Postgres", 26 * MIN),
+                 ("Why is checkout slow?", 3 * HOUR), ("Add refund webhooks", 1 * DAY),
+                 ("Upgrade to Rust 1.92", 2 * DAY), ("Explain the auth module", 5 * DAY),
+                 ("Write a seed script", 8 * DAY)],
+    "shop-web": [("Dark mode for the cart", 40 * MIN), ("Fix the flaky search test", 6 * HOUR),
+                 ("Move to the new router", 3 * DAY)],
+    "dotfiles": [("Tidy up my zshrc", 2 * DAY), ("Back up Rex settings", 9 * DAY)],
+}
+for project, conversations in projects.items():
+    root = home / "src" / project
+    (root / ".git").mkdir(parents=True, exist_ok=True)
+    folder = home / ".claude/projects" / project
+    folder.mkdir(parents=True, exist_ok=True)
+    for n, (title, age) in enumerate(conversations):
+        id = f"{project}-{n}"
+        lines = [{"type": "user", "cwd": str(root), "entrypoint": "cli", "message": {"content": title}},
+                 {"type": "ai-title", "aiTitle": title, "sessionId": id}]
+        path = folder / f"{id}.jsonl"
+        path.write_text("\n".join(map(json.dumps, lines)))
+        os.utime(path, (time.time() - age,) * 2)

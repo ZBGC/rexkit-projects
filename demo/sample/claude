@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Stands in for Claude Code in the recording: it says which conversation it has open, and its state."""
+import json, os, pathlib, sys, time
+
+resumed = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "new"
+state = os.environ.get("SAMPLE_STATE", "idle")
+sessions = pathlib.Path(os.environ["HOME"], ".claude/sessions")
+sessions.mkdir(parents=True, exist_ok=True)
+(sessions / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": resumed}))
+print(f"\033]7501;state={state}:app=claude-code\033\\", end="")
+print(f"\n  Claude Code (sample)\n\n  > {'Continuing ' + resumed if resumed != 'new' else 'New conversation'}\n", flush=True)
+time.sleep(600)

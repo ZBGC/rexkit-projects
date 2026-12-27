@@ -1,0 +1,43 @@
+[package]
+name = "rexkit-projects"
+description = "Rex block that lists your coding agents' conversations by project, and opens them"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ZBGC/rexkit-projects"
+authors = ["ZBGC"]
+keywords = ["rex", "superlogical", "terminal", "claude", "agents"]
+categories = ["command-line-utilities"]
+exclude = ["/demo", "/.github"]
+
+[dependencies]
+rexkit-agents = "0.2.2"
+rexkit-block = "0.2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Until RexKit 0.2.2 is on crates.io.
+[patch.crates-io]
+rexkit-agents = { git = "https://github.com/ZBGC/rexkit", branch = "conversations" }
+rexkit-block = { git = "https://github.com/ZBGC/rexkit", branch = "conversations" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"

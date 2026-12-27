@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Mirrors the Projects block below the session's tabs: watch-projects SECONDS"""
+import json, subprocess, sys, time
+
+
+def rex(*args):
+    return subprocess.run(["rex", *args], capture_output=True, text=True).stdout
+
+
+end = time.time() + float(sys.argv[1])
+print("\033[?25l\033[2J", end="")
+while time.time() < end:
+    tabs = []
+    for line in rex("window", "list").splitlines()[1:]:
+        active = line.rstrip().endswith("*")
+        label = line.split(None, 1)[1].split("  ")[0]
+        tabs.append(f"\033[{'7' if active else '2'}m {label} \033[0m")
+    block = rex("capture", "-b", "projects", "--format=vt").replace("\r", "")
+    screen = " ".join(tabs) + "\n\033[2m" + "─" * 80 + "\033[0m\n" + block
+    # Erase the rest of each line, so nothing from the last frame shows through.
+    print("\033[H" + "\033[K\n".join(screen.splitlines()[:26]) + "\033[0m\033[J", end="", flush=True)
+    time.sleep(0.15)
+print("\033[?25h")
