@@ -17,11 +17,6 @@ rexkit-block = "0.2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# Until RexKit 0.2.2 is on crates.io.
-[patch.crates-io]
-rexkit-agents = { git = "https://github.com/ZBGC/rexkit", branch = "conversations" }
-rexkit-block = { git = "https://github.com/ZBGC/rexkit", branch = "conversations" }
-
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
