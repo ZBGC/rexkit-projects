@@ -1,13 +1,16 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 //! Lists the conversations with coding agents by project, shows which need attention, and opens
-//! them: the pane that has one, or a new tab that continues it.
+//! them: the pane that has one, or a new tab that continues it. A shared project has several
+//! repositories, and one memory for all agents in it.
 
-use rexkit_agents::{conversations, project, Agent, Conversation};
+mod shared;
+
+use rexkit_agents::{conversations, project, Agent, Conversation, Launch, Workspace};
 use rexkit_block::{
     process::home_dir,
     task::{self, Task, TaskState},
-    widgets::{truncate, width, List},
+    widgets::{truncate, width, List, TextInput},
     AgentStatus, BlockLuaOptions, BlockMethodSpec, BlockSpec, Frame, KeyEvent, MouseEvent,
     MouseKind, RexBlock, RexCall, Span, Style,
 };
@@ -42,6 +45,13 @@ const BLUE: &str = "#7aa2f7";
 #[serde(default)]
 struct Projects {
     conversations: Vec<Conversation>,
+    /// In [`groups`](Self::groups) and other places, the path of a shared project is its `home`.
+    shared: Vec<Workspace>,
+    /// Repositories that a shared project can have.
+    repos: Vec<PathBuf>,
+    choosing: Option<Choosing>,
+    /// The shared project to remove, while asking whether to.
+    removing: Option<PathBuf>,
     /// Every terminal in which an agent reports its status.
     agents: Vec<AgentStatus>,
     list: List,
@@ -50,6 +60,8 @@ struct Projects {
     whole: BTreeSet<PathBuf>,
     /// The project to start a conversation in, while asking which agent to use.
     starting: Option<PathBuf>,
+    /// The agents to choose from then.
+    installed: Vec<Agent>,
     /// The conversation that was opened last, and when.
     opened: Option<(String, u64)>,
     notice: String,
@@ -61,9 +73,42 @@ struct Projects {
     calls: Vec<RexCall>,
 }
 
+/// Choosing the repositories of a shared project.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Choosing {
+    /// The project to change, or none for a new one.
+    home: Option<PathBuf>,
+    chosen: Vec<PathBuf>,
+    /// What to look for.
+    find: TextInput,
+    /// The directory whose path was typed there.
+    typed: Option<PathBuf>,
+    list: List,
+    /// The name of a new one, which is the last thing to ask.
+    name: Option<TextInput>,
+}
+
+impl Choosing {
+    /// The repositories to show: those that match, with the chosen ones first at the start.
+    fn rows<'a>(&'a self, repos: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+        let find = self.find.text().trim().to_lowercase();
+        let mut rows: Vec<_> = self.typed.iter().collect();
+        for repo in self.chosen.iter().chain(repos) {
+            let matches = tilde(repo).to_lowercase().contains(&find);
+            if (matches || find.is_empty()) && !rows.contains(&repo) {
+                rows.push(repo);
+            }
+        }
+        rows
+    }
+}
+
 enum Row<'a> {
     Project {
         path: &'a Path,
+        name: String,
+        shared: bool,
         folded: bool,
         /// What a closed project hides, and the state in there that matters most.
         hidden: usize,
@@ -142,12 +187,19 @@ impl Projects {
     fn groups(&self) -> Vec<(PathBuf, Group<'_>)> {
         let mut groups: BTreeMap<PathBuf, Group<'_>> = BTreeMap::new();
         let mut known = BTreeSet::new();
+        for work in &self.shared {
+            groups.insert(work.home.clone(), Group::default());
+        }
         for conversation in &self.conversations {
             let pane = conversation.pane.as_deref();
             let agent = self.agents.iter().find(|a| Some(&*a.block_id) == pane);
             known.extend(pane);
             // Without a project, the path is empty.
-            let path = conversation.project.clone().unwrap_or_default();
+            let path = conversation
+                .project
+                .as_deref()
+                .unwrap_or_else(|| Path::new(""));
+            let path = self.place(path);
             let group = groups.entry(path).or_default();
             group.updated = group.updated.max(conversation.updated);
             group.conversations.push((conversation, agent));
@@ -156,7 +208,7 @@ impl Projects {
             let ours = Agent::of(agent).is_some();
             if let (true, Some(directory)) = (ours, &agent.directory) {
                 if !known.contains(&*agent.block_id) {
-                    let group = groups.entry(project(directory)).or_default();
+                    let group = groups.entry(self.place(&project(directory))).or_default();
                     group.panes.push(agent);
                 }
             }
@@ -173,14 +225,30 @@ impl Projects {
         groups
     }
 
+    /// The shared project that a repository is in, or the repository itself.
+    fn place(&self, repo: &Path) -> PathBuf {
+        let mut shared = self.shared.iter();
+        shared
+            .find(|work| work.directories.iter().any(|dir| dir == repo))
+            .map_or_else(|| repo.to_owned(), |work| work.home.clone())
+    }
+
+    /// The shared project with this path.
+    fn shared(&self, path: &Path) -> Option<&Workspace> {
+        self.shared.iter().find(|work| work.home == path)
+    }
+
     fn rows<'a>(&self, groups: &'a [(PathBuf, Group<'a>)]) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
         for (path, group) in groups {
             let folded = self.folded.contains(path);
             let agents = group.conversations.iter().filter_map(|(_, agent)| *agent);
             let state = agents.chain(group.panes.iter().copied());
+            let shared = self.shared(path);
             rows.push(Row::Project {
                 path,
+                name: shared.map_or_else(|| name(path), |work| work.name.clone()),
+                shared: shared.is_some(),
                 folded,
                 hidden: group.panes.len() + group.conversations.len(),
                 state: state.filter_map(State::of).max(),
@@ -227,8 +295,12 @@ impl Projects {
         if let Some(task) = &mut self.task {
             match task.poll() {
                 TaskState::Done(found) => {
-                    let found = serde_json::from_value(found).unwrap_or_default();
-                    self.change(|projects| projects.conversations = found);
+                    let found: Found = serde_json::from_value(found).unwrap_or_default();
+                    self.change(|projects| {
+                        projects.conversations = found.conversations;
+                        projects.shared = found.shared;
+                        projects.repos = found.repos;
+                    });
                 }
                 TaskState::Failed(error) => {
                     self.notice = format!("Couldn't read the conversations: {error}");
@@ -284,13 +356,16 @@ impl Projects {
             "Opening…".clone_into(&mut self.notice);
         } else {
             let directory = conversation.directory.clone().or_else(home_dir);
-            let command = conversation.command();
-            let started = self.tab(
-                conversation.agent,
-                command,
-                directory.as_deref(),
-                &conversation.title,
-            );
+            let place = conversation.project.as_deref().map(|repo| self.place(repo));
+            let work = place.and_then(|path| self.shared(&path));
+            let launch = match (work, &directory) {
+                (Some(work), Some(directory)) => {
+                    work.launch(conversation.agent, directory, Some(&conversation.id))
+                }
+                _ => plain(conversation.command()),
+            };
+            let title = &conversation.title;
+            let started = self.tab(conversation.agent, launch, directory.as_deref(), title);
             if started {
                 self.opened = Some((conversation.id, now));
             }
@@ -298,13 +373,7 @@ impl Projects {
     }
 
     /// Opens a tab that runs an agent. Returns whether it could.
-    fn tab(
-        &mut self,
-        agent: Agent,
-        mut command: Vec<String>,
-        directory: Option<&Path>,
-        label: &str,
-    ) -> bool {
+    fn tab(&mut self, agent: Agent, launch: Launch, directory: Option<&Path>, label: &str) -> bool {
         // The shell would start in the home directory instead.
         let Some(directory) = directory.filter(|directory| directory.is_dir()) else {
             "Its folder is gone".clone_into(&mut self.notice);
@@ -314,6 +383,7 @@ impl Projects {
             self.notice = format!("{} isn't installed", agent.name());
             return false;
         };
+        let mut command = launch.command;
         command[0] = program.to_string_lossy().into_owned();
         self.calls.push(RexCall::new(
             "session.new_window",
@@ -323,7 +393,7 @@ impl Projects {
                 "layout": { "block": {
                     "flavor": "com.superlogical.terminal.shell",
                     "label": truncate(label, 40),
-                    "options": { "command": command, "cwd": directory },
+                    "options": { "command": command, "cwd": directory, "env": launch.env },
                 } },
             }),
         ));
@@ -333,9 +403,195 @@ impl Projects {
     }
 
     fn start(&mut self, agent: Agent, path: &Path) {
-        let label = format!("{}: new", name(path));
-        let command = vec![agent.program().to_owned()];
-        self.tab(agent, command, Some(path), &label);
+        let Some(work) = self.shared(path).cloned() else {
+            let label = format!("{}: new", name(path));
+            let launch = plain(vec![agent.program().to_owned()]);
+            self.tab(agent, launch, Some(path), &label);
+            return;
+        };
+        // In the repository of the selected conversation, or else the first.
+        let selected = {
+            let groups = self.groups();
+            let rows = self.rows(&groups);
+            match rows.get(self.list.selected) {
+                Some(Row::Conversation(it, _)) => it.project.clone(),
+                _ => None,
+            }
+        };
+        let mut start = selected.filter(|repo| work.directories.contains(repo));
+        start = start.or_else(|| work.directories.first().cloned());
+        let Some(start) = start else { return };
+        // Someone may have removed the instructions.
+        if let Err(error) = work.save() {
+            self.notice = format!("Couldn't write the shared memory: {error}");
+            return;
+        }
+        let label = format!("{}: new", work.name);
+        self.tab(
+            agent,
+            work.launch(agent, &start, None),
+            Some(&start),
+            &label,
+        );
+    }
+
+    /// Opens the memory of the selected shared project: in Rex's viewer, or in the user's editor.
+    fn open_memory(&mut self, edit: bool) {
+        let path = self.selected_project().unwrap_or_default();
+        let Some(work) = self.shared(&path) else {
+            "Select a shared project first. s makes one".clone_into(&mut self.notice);
+            return;
+        };
+        let label = truncate(&format!("{}: memory", work.name), 40);
+        let memory = work.memory();
+        let block = if edit {
+            let editor = "exec ${VISUAL:-${EDITOR:-nano}} \"$0\"";
+            let command = if cfg!(windows) {
+                json!(["notepad", memory])
+            } else {
+                json!(["/bin/sh", "-c", editor, memory])
+            };
+            json!({
+                "flavor": "com.superlogical.terminal.shell",
+                "label": label,
+                "options": { "command": command },
+            })
+        } else {
+            json!({
+                "flavor": "com.superlogical.viewer.file",
+                "label": label,
+                "options": { "path": memory },
+            })
+        };
+        self.calls.push(RexCall::new(
+            "session.new_window",
+            json!({
+                "session_id": RexCall::HERE,
+                "window_label": label,
+                "layout": { "block": block },
+            }),
+        ));
+    }
+
+    /// Starts choosing the repositories of a new shared project, or of the selected one.
+    fn choose(&mut self, new: bool) {
+        let path = self.selected_project().unwrap_or_default();
+        let work = self.shared(&path).filter(|_| !new);
+        self.choosing = match work {
+            Some(work) => Some(Choosing {
+                home: Some(work.home.clone()),
+                chosen: work.directories.clone(),
+                ..Choosing::default()
+            }),
+            None if new => Some(Choosing {
+                // Most likely, it's to have the selected one.
+                chosen: self.repos.iter().filter(|r| **r == path).cloned().collect(),
+                ..Choosing::default()
+            }),
+            None => {
+                "Select a shared project first. s makes one".clone_into(&mut self.notice);
+                None
+            }
+        };
+    }
+
+    fn choosing_key(&mut self, mut choosing: Choosing, event: &KeyEvent) {
+        let key = event.key.as_str();
+        if key == "Esc" {
+            return;
+        }
+        if let Some(name) = &mut choosing.name {
+            if key == "Enter" {
+                let made = shared::create(&shared::root(), name.text(), choosing.chosen.clone());
+                match made {
+                    Ok(work) => return self.made(work),
+                    Err(error) => self.notice = format!("Couldn't make it: {error}"),
+                }
+            } else {
+                name.on_key(event);
+            }
+            self.choosing = Some(choosing);
+            return;
+        }
+        let rows = choosing.rows(&self.repos);
+        let (len, page) = (rows.len(), self.page);
+        let row = rows.get(choosing.list.selected).map(|row| (*row).clone());
+        match (key, row) {
+            ("Space", Some(row)) => {
+                if let Some(at) = choosing.chosen.iter().position(|repo| *repo == row) {
+                    // It would go somewhere else in the list otherwise.
+                    if !self.repos.contains(&row) {
+                        self.repos.push(row);
+                    }
+                    choosing.chosen.remove(at);
+                } else {
+                    choosing.chosen.push(row);
+                }
+                let rows = choosing.rows(&self.repos).len();
+                choosing.list.settle(rows, page);
+            }
+            ("Enter", _) if choosing.chosen.is_empty() => {
+                "Choose at least one with space".clone_into(&mut self.notice);
+            }
+            ("Enter", _) => {
+                let home = choosing.home.clone();
+                if let Some(mut work) = home.and_then(|home| self.shared(&home).cloned()) {
+                    work.directories = choosing.chosen;
+                    match shared::save(&work) {
+                        Ok(()) => self.made(work),
+                        Err(error) => self.notice = format!("Couldn't save it: {error}"),
+                    }
+                    return;
+                }
+                let mut input = TextInput::default();
+                let names: Vec<_> = choosing.chosen.iter().take(2).map(|r| name(r)).collect();
+                input.set(names.join(" + "));
+                choosing.name = Some(input);
+            }
+            ("Up" | "Down" | "PageUp" | "PageDown", _) => {
+                choosing.list.on_key(event, len, page);
+                choosing.list.settle(len, page);
+            }
+            _ => {
+                if choosing.find.on_key(event) {
+                    choosing.typed = shared::typed(choosing.find.text());
+                    choosing.list = List::default();
+                }
+            }
+        }
+        self.choosing = Some(choosing);
+    }
+
+    /// Shows a shared project that was just made or changed.
+    fn made(&mut self, work: Workspace) {
+        let key = format!("project {}", work.home.display());
+        self.shared.retain(|other| other.home != work.home);
+        self.shared.push(work);
+        let at = {
+            let groups = self.groups();
+            let rows = self.rows(&groups);
+            rows.iter().position(|row| row.key() == key)
+        };
+        self.list.selected = at.unwrap_or_default();
+        self.list.settle(self.len(), self.page);
+        // One that is under way doesn't know it.
+        self.task = None;
+        self.looked = 0;
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let Some(work) = self.shared(path) else {
+            return;
+        };
+        match shared::remove(work) {
+            Ok(()) => {
+                self.notice = format!("Removed. Its memory is still in {}", tilde(path));
+                self.change(|projects| projects.shared.retain(|work| work.home != path));
+                self.task = None;
+                self.looked = 0;
+            }
+            Err(error) => self.notice = format!("Couldn't remove it: {error}"),
+        }
     }
 
     /// The project of the selected row.
@@ -378,10 +634,11 @@ impl Projects {
             "Select a project first".clone_into(&mut self.notice);
             return;
         }
-        let mut installed = Agent::ALL.iter().filter(|agent| agent.find().is_some());
-        match (installed.next(), installed.next()) {
-            (None, _) => "No agent is installed".clone_into(&mut self.notice),
-            (Some(&agent), None) => self.start(agent, &path),
+        let every = Agent::EVERY.iter().copied();
+        self.installed = every.filter(|agent| agent.find().is_some()).collect();
+        match self.installed[..] {
+            [] => "No agent is installed".clone_into(&mut self.notice),
+            [agent] => self.start(agent, &path),
             _ => self.starting = Some(path),
         }
     }
@@ -402,7 +659,11 @@ impl Projects {
                 };
                 let icon = match agent {
                     Some(Agent::Claude) => "✻ ",
+                    Some(Agent::Codex) => "◇ ",
                     Some(Agent::Antigravity) => "▲ ",
+                    Some(Agent::Gemini) => "✦ ",
+                    Some(Agent::OpenCode) => "□ ",
+                    Some(Agent::Copilot) => "◎ ",
                     _ => "  ",
                 };
                 let room = cells.saturating_sub(8 + width(age));
@@ -423,18 +684,23 @@ impl Projects {
             };
         match row {
             Row::Project {
-                path,
+                name,
+                shared,
                 folded,
                 hidden,
                 state,
+                ..
             } => {
                 let arrow = if *folded { "▸ " } else { "▾ " };
-                let name = truncate(&name(path), cells.saturating_sub(12));
+                let name = truncate(name, cells.saturating_sub(if *shared { 20 } else { 12 }));
                 let mut spans = vec![
                     mark,
                     Span::styled(arrow, dim.clone()),
                     Span::styled(name, Style::plain().fg(BLUE).bold()),
                 ];
+                if *shared {
+                    spans.push(Span::styled("  shared", dim.clone()));
+                }
                 if *folded {
                     spans.push(Span::styled(format!("  {hidden}"), dim));
                     if let Some(state) = state {
@@ -461,7 +727,7 @@ impl Projects {
     }
 
     /// What there is no room for in the row.
-    fn detail(row: &Row<'_>) -> String {
+    fn detail(&self, row: &Row<'_>) -> String {
         let with_state = |name: &str, status: Option<&AgentStatus>| {
             let Some((status, state)) = status.and_then(|s| Some((s, State::of(s)?))) else {
                 return name.to_owned();
@@ -472,11 +738,20 @@ impl Projects {
             format!("{name} · {}{colon}{message}", state.text())
         };
         match row {
-            Row::Project { path, .. } | Row::More { path, .. } => tilde(path),
+            Row::Project { path, .. } | Row::More { path, .. } => {
+                let names = |work: &Workspace| {
+                    let names: Vec<_> = work.directories.iter().map(|dir| name(dir)).collect();
+                    names.join(" · ")
+                };
+                self.shared(path).map_or_else(|| tilde(path), names)
+            }
             Row::Conversation(it, status) => {
                 let name = match &it.directory {
                     Some(directory) if it.directory != it.project => {
                         format!("{} · {}", it.agent.name(), tilde(directory))
+                    }
+                    Some(repo) if self.place(repo) != *repo => {
+                        format!("{} · {}", it.agent.name(), name(repo))
                     }
                     _ => it.agent.name().to_owned(),
                 };
@@ -488,6 +763,25 @@ impl Projects {
             }
         }
     }
+}
+
+/// The key that starts an agent.
+const fn letter(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "c",
+        Agent::Codex => "x",
+        Agent::Antigravity => "a",
+        Agent::Gemini => "g",
+        Agent::OpenCode => "o",
+        Agent::Copilot => "p",
+        _ => "",
+    }
+}
+
+fn plain(command: Vec<String>) -> Launch {
+    let mut launch = Launch::default();
+    launch.command = command;
+    launch
 }
 
 fn focus(session: &str, block: &str) -> RexCall {
@@ -546,8 +840,16 @@ fn cache() -> PathBuf {
         .join("rexkit-projects")
 }
 
+/// What a look at the files finds.
+#[derive(Default, Serialize, Deserialize)]
+struct Found {
+    conversations: Vec<Conversation>,
+    shared: Vec<Workspace>,
+    repos: Vec<PathBuf>,
+}
+
 /// Lists the conversations, in the background process.
-fn look() -> Vec<Conversation> {
+fn look() -> Found {
     let dir = cache();
     let file = dir.join("conversations.json");
     let known: Vec<Conversation> = fs::read(&file)
@@ -562,8 +864,13 @@ fn look() -> Vec<Conversation> {
         let bytes = serde_json::to_vec(&found).unwrap_or_default();
         let _ = fs::write(&partial, bytes).and_then(|()| fs::rename(&partial, &file));
     }
+    let repos = shared::repos(&found);
     found.truncate(MOST);
-    found
+    Found {
+        conversations: found,
+        shared: shared::load(&shared::root()),
+        repos,
+    }
 }
 
 impl RexBlock for Projects {
@@ -574,7 +881,7 @@ impl RexBlock for Projects {
             action_name: "rexkit_projects_open".to_owned(),
             title: "Projects".to_owned(),
             category: "Agents".to_owned(),
-            keywords: "conversation history resume sidebar claude antigravity".to_owned(),
+            keywords: "conversation history resume sidebar shared memory claude codex antigravity gemini opencode copilot".to_owned(),
             description: "Your conversations with coding agents, by project.".to_owned(),
             binary_name: "rexkit-projects".to_owned(),
             daemon_args: Vec::new(),
@@ -605,6 +912,7 @@ impl RexBlock for Projects {
         self.opened = None;
         self.notice = match method {
             "session.focus_block" => "That pane is gone".to_owned(),
+            // The same call opens the memory.
             _ => format!("Couldn't open it: {error}"),
         };
         self.looked = 0;
@@ -622,12 +930,21 @@ impl RexBlock for Projects {
 
     fn on_key(&mut self, event: KeyEvent) {
         if let Some(path) = self.starting.take() {
-            match event.key.as_str() {
-                "c" => self.start(Agent::Claude, &path),
-                "a" => self.start(Agent::Antigravity, &path),
-                _ => {}
+            let mut installed = self.installed.iter().copied();
+            if let Some(agent) = installed.find(|agent| letter(*agent) == event.key) {
+                self.start(agent, &path);
             }
             return;
+        }
+        if let Some(path) = self.removing.take() {
+            if event.key == "y" {
+                self.remove(&path);
+            }
+            return;
+        }
+        if let Some(choosing) = self.choosing.take() {
+            self.notice.clear();
+            return self.choosing_key(choosing, &event);
         }
         let len = self.len();
         if self.list.on_key(&event, len, self.page) {
@@ -643,6 +960,14 @@ impl RexBlock for Projects {
             "Left" | "h" => self.fold(true),
             "Right" | "l" => self.fold(false),
             "n" => self.new_conversation(),
+            "s" => self.choose(true),
+            "e" => self.choose(false),
+            "m" => self.open_memory(event.shift),
+            "M" => self.open_memory(true),
+            "d" => {
+                let path = self.selected_project().unwrap_or_default();
+                self.removing = self.shared(&path).is_some().then_some(path);
+            }
             "r" => self.looked = 0,
             _ => {}
         }
@@ -656,12 +981,43 @@ impl RexBlock for Projects {
             return;
         }
         self.starting = None;
+        self.removing = None;
+        if let Some(choosing) = &mut self.choosing {
+            if choosing.name.is_none() {
+                let len = choosing.rows(&self.repos).len();
+                let clicked = choosing.list.on_mouse(&event, TOP, len, self.page);
+                choosing.list.settle(len, self.page);
+                if clicked {
+                    self.on_key(KeyEvent {
+                        key: "Space".to_owned(),
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                    });
+                }
+            }
+            return;
+        }
         let len = self.len();
         let before = self.list.selected;
         let clicked = self.list.on_mouse(&event, TOP, len, self.page);
         self.list.settle(len, self.page);
         if clicked {
             self.open(before == self.list.selected);
+        }
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        let Some(choosing) = &mut self.choosing else {
+            return;
+        };
+        let text = text.trim();
+        if let Some(name) = &mut choosing.name {
+            name.insert(text);
+        } else {
+            choosing.find.insert(text);
+            choosing.typed = shared::typed(choosing.find.text());
+            choosing.list = List::default();
         }
     }
 
@@ -679,6 +1035,9 @@ impl RexBlock for Projects {
     fn render(&self, frame: &mut Frame) {
         let dim = Style::plain().dim();
         let cells = usize::from(frame.width);
+        if let Some(choosing) = &self.choosing {
+            return self.draw_choosing(choosing, frame);
+        }
         let groups = self.groups();
         let rows = self.rows(&groups);
         frame.print_styled(2, 1, "Projects", Style::plain().bold());
@@ -700,19 +1059,101 @@ impl RexBlock for Projects {
         let room = cells.saturating_sub(3);
         let bottom = frame.height;
         if self.starting.is_some() {
-            let text = truncate("New: c Claude · a Antigravity", room);
-            frame.print_styled(2, bottom, text, amber);
+            let agents = self.installed.iter();
+            let agents = agents.map(|agent| format!("{} {}", letter(*agent), agent.name()));
+            let agents = agents.collect::<Vec<_>>().join(" · ");
+            frame.print_styled(2, bottom, truncate(&agents, room), amber);
+            return;
+        }
+        if self.removing.is_some() {
+            let text = "Remove it? Its memory stays. y yes";
+            frame.print_styled(2, bottom, truncate(text, room), amber);
             return;
         }
         if self.notice.is_empty() {
-            let detail = rows.get(self.list.selected).map(Self::detail);
+            let detail = rows.get(self.list.selected).map(|row| self.detail(row));
             let detail = truncate(&detail.unwrap_or_default(), room);
             frame.print_styled(2, bottom.saturating_sub(1), detail, dim.clone());
         } else {
             let notice = truncate(&self.notice, room);
             frame.print_styled(2, bottom.saturating_sub(1), notice, amber);
         }
-        let keys = "enter open · n new · ←→ fold";
+        let keys = match rows.get(self.list.selected) {
+            Some(Row::Project { shared: true, .. }) => "n new · m memory · e repos · d remove",
+            _ => "enter open · n new · s share · ←→ fold",
+        };
+        frame.print_styled(2, bottom, truncate(keys, room), dim);
+    }
+}
+
+impl Projects {
+    fn draw_choosing(&self, choosing: &Choosing, frame: &mut Frame) {
+        let dim = Style::plain().dim();
+        let amber = Style::plain().fg(AMBER);
+        let bottom = frame.height;
+        let room = usize::from(frame.width).saturating_sub(3);
+        let changed = choosing.home.as_deref().and_then(|home| self.shared(home));
+        let title = changed.map_or("New shared project", |work| &work.name);
+        frame.print_styled(2, 1, truncate(title, room), Style::plain().bold());
+        let input = |input: &TextInput| {
+            let (mut rows, cursor) = input.rows(room.saturating_sub(6));
+            rows.swap_remove(cursor)
+        };
+        let (help, keys) = if let Some(name) = &choosing.name {
+            frame.print_styled(2, TOP, "Name", dim.clone());
+            frame.print(8, TOP, input(name));
+            for (y, repo) in (TOP + 2..bottom.saturating_sub(2)).zip(&choosing.chosen) {
+                frame.print_styled(2, y, truncate(&tilde(repo), room), dim.clone());
+            }
+            (
+                "All agents in it share one memory",
+                "enter make it · esc cancel",
+            )
+        } else {
+            frame.print_styled(2, 2, "Find", dim.clone());
+            frame.print(8, 2, input(&choosing.find));
+            let rows = choosing.rows(&self.repos);
+            if rows.is_empty() {
+                frame.print_styled(2, TOP, "No such repository. Type its path", dim.clone());
+            }
+            for (y, at) in (TOP..).zip(choosing.list.visible(rows.len(), self.page)) {
+                let chosen = choosing.chosen.contains(rows[at]);
+                let selected = at == choosing.list.selected;
+                let style = if selected {
+                    Style::plain().bold()
+                } else {
+                    Style::plain()
+                };
+                let repo = name(rows[at]);
+                let place = rows[at].parent().map(tilde).unwrap_or_default();
+                let place = truncate(&place, room.saturating_sub(width(&repo) + 6));
+                frame.print(
+                    1,
+                    y,
+                    vec![
+                        Span::styled(if selected { "▌" } else { " " }, Style::plain().fg(BLUE)),
+                        Span::styled(
+                            if chosen { "✓ " } else { "· " },
+                            if chosen {
+                                Style::plain().fg(GREEN)
+                            } else {
+                                dim.clone()
+                            },
+                        ),
+                        Span::styled(truncate(&repo, room.saturating_sub(3)), style),
+                        Span::styled(format!("  {place}"), dim.clone()),
+                    ],
+                );
+            }
+            let next = "space choose · enter next · esc cancel";
+            ("Its repositories. The first is where agents start", next)
+        };
+        let (help, style) = if self.notice.is_empty() {
+            (help, dim.clone())
+        } else {
+            (&*self.notice, amber)
+        };
+        frame.print_styled(2, bottom.saturating_sub(1), truncate(help, room), style);
         frame.print_styled(2, bottom, truncate(keys, room), dim);
     }
 }
@@ -846,6 +1287,29 @@ mod tests {
         projects.on_agents(&[agent("block:1", "done")]);
         press(&mut projects, &["Enter"]);
         assert_eq!(projects.take_calls(), [focus("session:2", "block:1")]);
+    }
+
+    #[test]
+    fn a_shared_project_has_the_conversations_of_its_repositories() {
+        let mut projects = projects();
+        let work = Workspace::new("Shop", ["/api".into(), "/web".into()], "/notes/shop");
+        projects.shared.push(work);
+        let rows = keys(&projects);
+        assert_eq!(rows[..3], ["project /notes/shop", "w", "a0"]);
+        assert!(!rows.contains(&"project /api".to_owned()));
+        projects.repos = vec!["/api".into(), "/web".into(), "/docs".into()];
+        // Its first repository goes, and another comes.
+        press(
+            &mut projects,
+            &["Home", "e", "Space", "d", "o", "c", "Space"],
+        );
+        let choosing = projects.choosing.take().unwrap();
+        assert_eq!(choosing.chosen, [Path::new("/web"), Path::new("/docs")]);
+        // The selected project is chosen to begin with, if it's a repository.
+        projects.shared.clear();
+        press(&mut projects, &["Home", "s", "Enter"]);
+        let name = projects.choosing.unwrap().name.unwrap();
+        assert_eq!(name.text(), "web");
     }
 
     #[test]

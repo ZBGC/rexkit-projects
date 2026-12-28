@@ -1,7 +1,7 @@
 [package]
 name = "rexkit-projects"
-description = "Rex block that lists your coding agents' conversations by project, and opens them"
-version = "0.1.0"
+description = "Rex block for your coding agents' conversations by project, with a memory that they share"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -12,8 +12,8 @@ categories = ["command-line-utilities"]
 exclude = ["/demo", "/.github"]
 
 [dependencies]
-rexkit-agents = "0.2.2"
-rexkit-block = "0.2.2"
+rexkit-agents = { git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
+rexkit-block = { git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
@@ -32,6 +32,8 @@ expect_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 module_name_repetitions = "allow"
+# unreachable_pub wants the opposite.
+redundant_pub_crate = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
