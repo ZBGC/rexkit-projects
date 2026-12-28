@@ -12,8 +12,8 @@ categories = ["command-line-utilities"]
 exclude = ["/demo", "/.github"]
 
 [dependencies]
-rexkit-agents = { git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
-rexkit-block = { git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
+rexkit-agents = { version = "0.2.7", git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
+rexkit-block = { version = "0.2.7", git = "https://github.com/ZBGC/rexkit", branch = "more-agents" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
